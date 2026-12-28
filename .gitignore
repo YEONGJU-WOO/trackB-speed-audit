@@ -1,0 +1,9 @@
+data/
+out/
+__pycache__/
+*.pyc
+*.npz
+*.pt
+*.bin
+*.pth*
+.venv/
