@@ -74,4 +74,4 @@ paper/                     figure script
 
 ## License
 
-[SLOT: license chosen by the authors]. CARE-PD data and the encoders' pretrained weights keep their own licenses and are not redistributed here.
+MIT License (see LICENSE). CARE-PD data and the encoders' pretrained weights keep their own licenses and are not redistributed here.
