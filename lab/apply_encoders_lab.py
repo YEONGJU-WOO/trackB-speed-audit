@@ -51,7 +51,7 @@ def motionbert_clips(img, w, h, fps=30.0, mode="resample30", model="motionbert")
     for ph in phases(to_h36m(img[..., :2] * np.array([w, h])), fps, mode):
         for cl, m in zip(*clips_of(ph, MODEL_CFG[model]["clip"])):
             x = crop_scale(cl, m); conf = np.repeat(m[:, None, None], 17, 1)
-            X.append(np.concatenate([x, conf], -1)[None]); M.append(m)
+            X.append(np.concatenate([x, conf], -1)[:, MODEL_CFG[model]["joints"]][None]); M.append(m)   # joint order as in CARE-PD
     return X, M
 
 

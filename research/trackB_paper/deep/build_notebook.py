@@ -42,6 +42,8 @@ SMOKE = False                      # True: 24 walks per cohort, 2 epochs, random
 MODELS = MODELS_DEFAULT                # e.g. ["motionbert", "potr", "motionagformer"]
 PROTOCOLS = ["6fold", "loso", "lodo"]
 N_AUG = 4                          # precomputed augmented copies per clip (plus the original)
+FINETUNE = FINETUNE_DEFAULT          # encoders to fine-tune end to end on the 6-fold splits, e.g. ["potr"]
+FT_SETTINGS = {"lr_backbone": 1e-5, "wd_backbone": 3e-4}   # fixed before running (PLAN_criteria.md, 2026-12-29)
 EXPORT_HEADS = True                # also save final heads trained on all 4 cohorts (to apply the encoders to new data)
 LOCAL_PKL = None                   # optional: folder with *_canonical.pkl instead of downloading
 OUT = "/kaggle/working" if os.path.isdir("/kaggle/working") else os.path.abspath("trackB_out")
@@ -90,7 +92,7 @@ if "motionagformer" in MODELS and not os.path.exists(W_MAGF):
                 MODELS = [m for m in MODELS if m != "motionagformer"]
 
 W_POTR = os.path.join(WORK, "potr_ntu.pt")
-if "potr" in MODELS and not os.path.exists(W_POTR):
+if ("potr" in MODELS or "potr" in FINETUNE) and not os.path.exists(W_POTR):
     try:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gdown"], check=True)
         with zipfile.ZipFile(carepd_bundle()) as z:
@@ -102,7 +104,7 @@ if "potr" in MODELS and not os.path.exists(W_POTR):
         print("POTR weight download failed:", repr(e))
         if not SMOKE:
             print("POTR will be skipped. Re-run later, or upload the CARE-PD Pretrained_checkpoints.zip as a Kaggle dataset and point W_POTR at the .pt file.")
-            MODELS = [m for m in MODELS if m != "potr"]'''
+            MODELS = [m for m in MODELS if m != "potr"]; FINETUNE = [m for m in FINETUNE if m != "potr"]'''
 
 DATA = '''def pkl_path(c):
     if LOCAL_PKL: return os.path.join(LOCAL_PKL, f"{c}_canonical.pkl")
@@ -144,6 +146,22 @@ for model in MODELS:
     print(json.dumps(report["models"][model]["summary"], indent=1)); del F
 print(f"total {(time.time() - T_START) / 60:.1f} min")'''
 
+RUN_FT = '''# End-to-end fine-tuning (encoder + linear head), official 6-fold splits only
+import csv
+report = json.load(open(os.path.join(OUT, "deep_report.json"))) if os.path.exists(os.path.join(OUT, "deep_report.json")) else {"models": {}}
+for model in FINETUNE:
+    t0 = time.time(); X, M, widx, vidx = build_clips(W, model, 1 if SMOKE else N_AUG)
+    wp = {"motionbert": W_MB, "potr": W_POTR, "motionagformer": W_MAGF}[model]
+    log = []
+    rows = finetune_protocol(model, W, X, M, widx, vidx, FOLDS, safe_load, REPO, wp, DEVICE, log, FT_SETTINGS,
+                             epochs_override=2 if SMOKE else None)
+    with open(os.path.join(OUT, f"preds_{model}_ft.csv"), "w", newline="") as f:
+        wr = csv.DictWriter(f, fieldnames=list(rows[0].keys())); wr.writeheader(); wr.writerows(rows)
+    report["models"][model + "_ft"] = dict(finetune=FT_SETTINGS, runs=log, seconds=round(time.time() - t0), summary=summarize(rows))
+    json.dump(report, open(os.path.join(OUT, "deep_report.json"), "w"), indent=1, default=str)
+    print(json.dumps(report["models"][model + "_ft"]["summary"], indent=1)); del X
+print(f"total {(time.time() - T_START) / 60:.1f} min")'''
+
 PACK = '''with zipfile.ZipFile(os.path.join(OUT, "trackB_deep_results.zip"), "w", zipfile.ZIP_DEFLATED) as z:
     for f in os.listdir(OUT):
         if f.startswith("preds_") or f.startswith("heads_") or f == "deep_report.json":
@@ -155,6 +173,8 @@ def main():
     models_default = os.environ.get("NB_MODELS", "motionbert,potr").split(",")
     global CONFIG
     CONFIG = CONFIG.replace("MODELS_DEFAULT", json.dumps(models_default))
+    ft_default = [m for m in os.environ.get("NB_FINETUNE", "").split(",") if m]
+    CONFIG = CONFIG.replace("FINETUNE_DEFAULT", json.dumps(ft_default))
     lib = lib_part(os.path.join(HERE, "carepd_deep.py"))
     doc = lib.split('"""')[1]
     dev = doc.split("Known differences (all written into the output's \"deviations\" field):")[1].split("Usage")[0].strip()
@@ -165,7 +185,8 @@ def main():
              code("# ---- inlined from research/trackB_paper/deep/carepd_deep.py ----\n" + lib + f"\nDEVIATIONS = {json.dumps(dev)}\n"),
              md("## Benchmark code and pretrained weights"), code(SETUP),
              md("## Load CARE-PD walks"), code(DATA),
-             md("## Features (frozen encoders) and linear heads on every split"), code(RUN), code(PACK)]
+             md("## Features (frozen encoders) and linear heads on every split"), code(RUN),
+             md("## End-to-end fine-tuning (only for the encoders listed in FINETUNE)"), code(RUN_FT), code(PACK)]
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                                        "language_info": {"name": "python"},
                                        "kaggle": {"accelerator": "gpu", "isInternetEnabled": True}},

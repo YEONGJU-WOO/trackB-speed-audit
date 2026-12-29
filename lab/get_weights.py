@@ -23,5 +23,8 @@ with zipfile.ZipFile(zp) as z:
         with z.open(hits[0]) as src, open(os.path.join(out, "motionagformer-s-h36m.pth.tr"), "wb") as dst:
             dst.write(src.read())
         print("MotionAGFormer:", os.path.join(out, "motionagformer-s-h36m.pth.tr"))
-    else:
-        print("MotionAGFormer not in the CARE-PD bundle: use the file the Kaggle notebook downloaded")
+    else:   # same fallback as the Kaggle notebook: the MotionAGFormer authors' MotionAGFormer-S (Human3.6M) file
+        dst = os.path.join(out, "motionagformer-s-h36m.pth.tr")
+        if not os.path.exists(dst):
+            subprocess.run([sys.executable, "-m", "gdown", "1DrF7WZdDvRPsH12gQm5DPXbviZ4waYFf", "-O", dst], check=True)
+        print("MotionAGFormer (authors' file):", dst)

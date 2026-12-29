@@ -4,7 +4,8 @@ Follows the CARE-PD benchmark code (TaatiTeam/CARE-PD, commit 9bc22b0) where it 
 frozen pretrained encoder + linear classifier ("classifier_only", the repo default),
 MotionBERT on orthographic 2D views (backright, side_right, 90-frame clips, crop_scale,
 confidence channel = 1, logits of the two views averaged), MotionAGFormer-S on the same 2D views
-(81-frame clips, the same preprocessing class as MotionBERT in CARE-PD), POTR on root-centred 3D
+(81-frame clips, the same preprocessing class as MotionBERT in CARE-PD, mirrored joint order as CARE-PD feeds it),
+POTR on root-centred 3D
 (80-frame clips, z-score per cohort, mirrored joint order), best hyper-parameters from the
 repo's configs/best_configs_augmented, losses FocalLoss / weighted CE, AdamW + StepLR(0.99).
 
@@ -43,7 +44,7 @@ LEFT, RIGHT = [4, 5, 6, 11, 12, 13], [1, 2, 3, 14, 15, 16]   # H36M order
 MODEL_CFG = {
     "motionbert": dict(clip=90, views=["backright", "side_right"], joints=MAJOR, dim_in=3),
     "potr": dict(clip=80, views=["3d"], joints=MAJOR_MIRRORED, dim_in=3),
-    "motionagformer": dict(clip=81, views=["backright", "side_right"], joints=MAJOR, dim_in=3),
+    "motionagformer": dict(clip=81, views=["backright", "side_right"], joints=MAJOR_MIRRORED, dim_in=3),  # mirrored as in CARE-PD const.py
 }
 TWO_D = ("motionbert", "motionagformer")
 
@@ -405,6 +406,96 @@ def run_protocol(model, W, feats, M_widx, M_vidx, folds_dir, safe_load, repo_dir
                 for wi, lg in fit_predict(trw, tew, c, True).items():
                     rows.append(_row(model, prot, "lodo", W[wi], lg))
                 print(f"[{model}] lodo {c} done, {time.time() - t0:.0f}s", flush=True)
+    return rows
+
+
+def finetune_protocol(model, W, X, M, widx, vidx, folds_dir, safe_load, repo_dir, weight_path, device, log, ft,
+                      epochs_override=None, protocols=("6fold",)):
+    """End-to-end fine-tuning (encoder + linear head) on CARE-PD's official 6-fold participant splits.
+    ft: dict(lr_backbone, wd_backbone). Head settings: CARE-PD's tuned probe values for the cohort (best_params).
+    Same clip copies as the frozen run; one random copy per clip per epoch; test on the un-augmented copy."""
+    import torch, torch.nn as nn
+    cfg = MODEL_CFG[model]; rows = []; walk_coh = np.array([w["cohort"] for w in W])
+    walk_sub = np.array([w["subject"] for w in W]); y_walk = np.array([w["y"] for w in W]); clip_y = y_walk[widx]
+    use_amp = device.type == "cuda"
+
+    def feats(enc, xb, mb):
+        if model in TWO_D:
+            f = enc(xb, return_rep=True).float(); w_ = mb[:, :, None, None]
+            return ((f * w_).sum(1) / w_.sum(1).clamp(min=1e-6)).reshape(len(xb), -1)
+        f = enc(xb.flatten(2)).float(); w_ = mb.t()[:, :, None]
+        return (f * w_).sum(0) / w_.sum(0).clamp(min=1e-6)
+
+    def fit_predict(train_w, test_w, cohort):
+        out_by_view = []
+        n_cls = 4 if (y_walk[train_w] == 3).any() else 3
+        for vi, v in enumerate(cfg["views"]):
+            hp, name = best_params(repo_dir, model, cohort, v, False)
+            tr = np.where(np.isin(widx, train_w) & (vidx == vi))[0]; te = np.where(np.isin(widx, test_w) & (vidx == vi))[0]
+            torch.manual_seed(0); rng = np.random.default_rng(0)
+            enc, _ = load_encoder(model, repo_dir, weight_path, device, allow_random=epochs_override is not None)
+            for q in enc.parameters():
+                q.requires_grad = True
+            with torch.no_grad():
+                dim = feats(enc.eval(), torch.from_numpy(X[tr[:2], 0]).to(device), torch.from_numpy(M[tr[:2]]).to(device)).shape[-1]
+            head = nn.Linear(dim, n_cls).to(device)
+            cnt = np.bincount(clip_y[tr], minlength=n_cls).astype(float)
+            wts = np.where(cnt > 0, 1.0 / np.maximum(cnt / cnt.sum(), 1e-12), 0); wts = wts / wts.sum()
+            crit = (FocalLoss(hp.get("alpha", 1), hp.get("gamma", 2)) if hp["criterion"] == "FocalLoss"
+                    else nn.CrossEntropyLoss(weight=torch.tensor(wts, dtype=torch.float32, device=device)))
+            opt = torch.optim.AdamW([{"params": enc.parameters(), "lr": ft["lr_backbone"], "weight_decay": ft["wd_backbone"]},
+                                     {"params": head.parameters(), "lr": hp["lr"], "weight_decay": hp.get("weight_decay", 0)}])
+            sch = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.99)
+            scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+            bs = int(hp["batch_size"]); E = int(epochs_override or hp["epochs"]); A1 = X.shape[1]; t0 = time.time()
+            for ep in range(E):
+                enc.train(); head.train(); perm = rng.permutation(len(tr)); pick = rng.integers(0, A1, len(tr))
+                for s in range(0, len(tr), bs):
+                    ii = perm[s:s + bs]; ci = tr[ii]
+                    xb = torch.from_numpy(X[ci, pick[ii]]).to(device); mb = torch.from_numpy(M[ci]).to(device)
+                    yb = torch.from_numpy(clip_y[ci].astype(np.int64)).to(device)
+                    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                        loss = crit(head(feats(enc, xb, mb)), yb)
+                    opt.zero_grad(); scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
+                sch.step()
+            enc.eval(); head.eval(); lg = []
+            with torch.no_grad():
+                for s in range(0, len(te), 256):
+                    ci = te[s:s + 256]
+                    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                        lg.append(head(feats(enc, torch.from_numpy(X[ci, 0]).to(device), torch.from_numpy(M[ci]).to(device))).float().cpu().numpy())
+            lg = np.concatenate(lg) if lg else np.zeros((0, n_cls))
+            if n_cls == 3:
+                lg = np.concatenate([lg, np.full((len(lg), 1), -1e4)], 1)
+            agg = {}
+            for wi, l in zip(widx[te], lg):
+                agg.setdefault(wi, []).append(l)
+            out_by_view.append({wi: np.mean(v_, 0) for wi, v_ in agg.items()})
+            log.append(dict(cfg=name, finetune=ft, epochs=E, n_train_clips=int(len(tr)), n_test_clips=int(len(te)),
+                            seconds=round(time.time() - t0)))
+            del enc, head, opt
+            if use_amp:
+                torch.cuda.empty_cache()
+        out = {}
+        for wi in test_w:
+            ls = [d[wi] for d in out_by_view if wi in d]
+            if ls:
+                out[wi] = np.mean(ls, 0)
+        return out
+
+    for prot in protocols:
+        t0 = time.time()
+        for c in COH:
+            folds = safe_load(os.path.join(folds_dir, (SIXFOLD if prot == "6fold" else LOSO)[c]))
+            for k, f in folds.items():
+                tr_s, te_s = set(map(str, f["train"])), set(map(str, f["eval"]))
+                trw = np.where((walk_coh == c) & np.isin(walk_sub, list(tr_s)))[0]
+                tew = np.where((walk_coh == c) & np.isin(walk_sub, list(te_s)))[0]
+                if len(tew) == 0 or len(trw) == 0:
+                    continue
+                for wi, lg in fit_predict(trw, tew, c).items():
+                    rows.append(_row(model + "_ft", prot, k, W[wi], lg))
+            print(f"[{model} fine-tune] {prot} {c} done, {time.time() - t0:.0f}s", flush=True)
     return rows
 
 
